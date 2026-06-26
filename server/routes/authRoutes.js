@@ -5,5 +5,6 @@ const { employeeLogin, adminLogin, employeeRegister } = require('../controllers/
 router.post('/employee/login', employeeLogin);
 router.post('/employee/register', employeeRegister);
 router.post('/admin/login', adminLogin);
+router.post('/login', adminLogin); // alias used by frontend /api/auth/login
 
 module.exports = router;

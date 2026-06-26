@@ -1,0 +1,12 @@
+{
+  "name": "kevalon-employee-attendance",
+  "version": "1.0.0",
+  "description": "Employee Attendance & Leave Management System",
+  "scripts": {
+    "start": "node server/server.js",
+    "install-server": "cd server && npm install"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}

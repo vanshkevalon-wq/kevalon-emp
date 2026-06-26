@@ -2,24 +2,42 @@ const Employee = require('../models/Employee');
 const Attendance = require('../models/Attendance');
 const LeaveRequest = require('../models/LeaveRequest');
 const CheckinRequest = require('../models/CheckinRequest');
+const AdjustmentRequest = require('../models/AdjustmentRequest');
 const { checkGeofence } = require('../utils/geofence');
 
 const getTodayDate = () => new Date().toISOString().split('T')[0];
 
-const enforceGeofence = (lat, lng) => {
-  if (lat === undefined || lng === undefined) {
-    return { ok: false, message: 'Location data is required. Please allow location access.' };
-  }
-  const result = checkGeofence(parseFloat(lat), parseFloat(lng));
-  if (!result.allowed) {
+// Block check-ins after 7 PM (19:00) — employees must check in on the next day
+const CHECKIN_CUTOFF_HOUR = 19; // 7 PM
+const enforceCheckinCutoff = () => {
+  const now = new Date();
+  const hour = now.getHours(); // local server time
+  if (hour >= CHECKIN_CUTOFF_HOUR) {
     return {
       ok: false,
-      message: `You are not within the office premises. You are ${result.distance}m away (allowed radius: ${result.radius}m).`,
-      distance: result.distance,
-      radius: result.radius,
+      message: `Check-in is not allowed after 7:00 PM. Please check in tomorrow morning.`,
     };
   }
   return { ok: true };
+};
+
+const enforceGeofence = (lat, lng) => {
+  // GEOFENCE DISABLED — uncomment the block below to re-enable distance check
+  return { ok: true };
+
+  // if (lat === undefined || lng === undefined) {
+  //   return { ok: false, message: 'Location data is required. Please allow location access.' };
+  // }
+  // const result = checkGeofence(parseFloat(lat), parseFloat(lng));
+  // if (!result.allowed) {
+  //   return {
+  //     ok: false,
+  //     message: `You are not within the office premises. You are ${result.distance}m away (allowed radius: ${result.radius}m).`,
+  //     distance: result.distance,
+  //     radius: result.radius,
+  //   };
+  // }
+  // return { ok: true };
 };
 
 // GET /api/employee/profile
@@ -38,15 +56,20 @@ const getProfile = async (req, res) => {
 const requestCheckin = async (req, res) => {
   try {
     const { lat, lng } = req.body;
+
+    // Block check-in after 7 PM
+    const cutoff = enforceCheckinCutoff();
+    if (!cutoff.ok) return res.status(403).json({ message: cutoff.message });
+
     const geo = enforceGeofence(lat, lng);
     if (!geo.ok) return res.status(403).json({ message: geo.message, distance: geo.distance, radius: geo.radius });
 
     const today = getTodayDate();
 
-    // Check if already has an active session today
+    // Block if employee already has an active (open) session
     const existing = await Attendance.findOne({ employeeId: req.user._id, date: today });
-    if (existing && existing.morningEntryTime) {
-      return res.status(400).json({ message: 'You have already checked in today.' });
+    if (existing && existing.sessionActive) {
+      return res.status(400).json({ message: 'You already have an active session. Check out first.' });
     }
 
     // Check if already has a pending request today
@@ -96,37 +119,52 @@ const getCheckinStatus = async (req, res) => {
 };
 
 // POST /api/employee/attendance/session-start
-// Called after admin approves — starts the timer
+// Called after admin approves — starts the timer (supports multiple sessions per day)
 const sessionStart = async (req, res) => {
   try {
     const today = getTodayDate();
 
-    // Verify admin approved
+    // Block re-checkin after 7 PM
+    const cutoff = enforceCheckinCutoff();
+    if (!cutoff.ok) return res.status(403).json({ message: cutoff.message });
+
+    let attendance = await Attendance.findOne({ employeeId: req.user._id, date: today });
+
+    // RE-CHECKIN: employee already has a record today with at least one completed session
+    // → skip admin approval, start new session directly
+    if (attendance && attendance.morningEntryTime) {
+      // Block if already in an active session
+      const openSession = attendance.sessionLogs.find(s => !s.logoutTime);
+      if (openSession) {
+        return res.status(200).json({ message: 'Session already active', attendance });
+      }
+
+      // Push new session starting now
+      const startTime = new Date();
+      attendance.sessionLogs.push({ loginTime: startTime, logoutTime: null });
+      attendance.sessionActive = true;
+      attendance.lastHeartbeat = new Date();
+      attendance.status = 'present';
+      attendance.nightLeavingTime = null; // clear so heartbeat works
+      await attendance.save();
+
+      return res.json({ message: 'Session started', attendance });
+    }
+
+    // FIRST CHECKIN of the day: require admin approval
     const checkinReq = await CheckinRequest.findOne({
       employeeId: req.user._id,
       date: today,
       status: 'approved',
-    });
+    }).sort({ createdAt: -1 });
+
     if (!checkinReq) {
       return res.status(403).json({ message: 'Check-in not approved by admin yet.' });
     }
 
-    // Check if session already started
-    const existing = await Attendance.findOne({ employeeId: req.user._id, date: today });
-    if (existing && existing.morningEntryTime) {
-      return res.status(200).json({ message: 'Session already started', attendance: existing });
-    }
-
     const startTime = checkinReq.approvedAt || new Date();
 
-    let attendance;
-    if (existing) {
-      await Attendance.updateOne(
-        { _id: existing._id },
-        { $set: { morningEntryTime: startTime, status: 'present', sessionActive: true, lastHeartbeat: new Date() } }
-      );
-      attendance = await Attendance.findById(existing._id);
-    } else {
+    if (!attendance) {
       attendance = await Attendance.create({
         employeeId: req.user._id,
         date: today,
@@ -134,7 +172,17 @@ const sessionStart = async (req, res) => {
         status: 'present',
         sessionActive: true,
         lastHeartbeat: new Date(),
+        sessionLogs: [{ loginTime: startTime, logoutTime: null }],
       });
+    } else {
+      // Record exists but no morningEntryTime yet (edge case)
+      attendance.sessionLogs.push({ loginTime: startTime, logoutTime: null });
+      attendance.morningEntryTime = startTime;
+      attendance.sessionActive = true;
+      attendance.lastHeartbeat = new Date();
+      attendance.status = 'present';
+      attendance.nightLeavingTime = null;
+      await attendance.save();
     }
 
     res.json({ message: 'Session started', attendance });
@@ -150,10 +198,16 @@ const sessionHeartbeat = async (req, res) => {
   try {
     const today = getTodayDate();
     const attendance = await Attendance.findOne({ employeeId: req.user._id, date: today });
-    if (!attendance || !attendance.morningEntryTime || attendance.nightLeavingTime) {
+
+    if (!attendance || !attendance.sessionActive) {
       return res.status(400).json({ message: 'No active session' });
     }
-    // Update lastHeartbeat timestamp
+    // Verify there is actually an open session log
+    const openSession = attendance.sessionLogs.find(s => !s.logoutTime);
+    if (!openSession) {
+      return res.status(400).json({ message: 'No active session' });
+    }
+
     await Attendance.updateOne(
       { _id: attendance._id },
       { $set: { sessionActive: true, lastHeartbeat: new Date() } }
@@ -165,7 +219,7 @@ const sessionHeartbeat = async (req, res) => {
 };
 
 // POST /api/employee/attendance/session-end
-// Called on beforeunload (tab close) or manual checkout
+// Called on manual checkout — closes ALL open session log entries
 const sessionEnd = async (req, res) => {
   try {
     const today = getTodayDate();
@@ -174,38 +228,43 @@ const sessionEnd = async (req, res) => {
     if (!attendance || !attendance.morningEntryTime) {
       return res.status(400).json({ message: 'No active session to end.' });
     }
-    if (attendance.nightLeavingTime) {
-      return res.status(400).json({ message: 'Session already ended.' });
+
+    // Check there is at least one open session
+    const hasOpen = attendance.sessionLogs.some(s => !s.logoutTime);
+    if (!hasOpen) {
+      return res.status(400).json({ message: 'No active session to end.' });
     }
 
-    const nightTime = new Date();
+    const checkoutTime = new Date();
 
-    // Calculate working hours
-    let totalMs = nightTime - attendance.morningEntryTime;
+    // Close ALL open session log entries (handles phantom duplicates gracefully)
+    attendance.sessionLogs.forEach(s => {
+      if (!s.logoutTime) s.logoutTime = checkoutTime;
+    });
+    attendance.sessionActive = false;
+
+    // Calculate total working hours across all completed sessions
+    let totalMs = 0;
+    attendance.sessionLogs.forEach(s => {
+      if (s.loginTime && s.logoutTime) {
+        const ms = new Date(s.logoutTime) - new Date(s.loginTime);
+        if (ms > 0) totalMs += ms;
+      }
+    });
     if (attendance.breakStartTime && attendance.breakEndTime) {
       totalMs -= (attendance.breakEndTime - attendance.breakStartTime);
     }
-    // Ensure non-negative
     if (totalMs < 0) totalMs = 0;
     const hours = parseFloat((totalMs / (1000 * 60 * 60)).toFixed(2));
-    // Status: 8h+ = present, any time worked < 8h = half-day, 0 = absent
     const status = hours >= 8 ? 'present' : hours > 0 ? 'half-day' : 'absent';
 
-    // Use updateOne to bypass pre-save hook which might reset status
-    await Attendance.updateOne(
-      { _id: attendance._id },
-      {
-        $set: {
-          nightLeavingTime: nightTime,
-          sessionActive: false,
-          totalWorkingHours: hours,
-          status,
-        },
-      }
-    );
+    attendance.nightLeavingTime = checkoutTime;
+    attendance.totalWorkingHours = hours;
+    if (attendance.status !== 'leave') attendance.status = status;
 
-    const updated = await Attendance.findById(attendance._id);
-    res.json({ message: 'Session ended', attendance: updated });
+    await attendance.save();
+
+    res.json({ message: 'Session ended', attendance });
   } catch (error) {
     console.error('Session end error:', error);
     res.status(500).json({ message: 'Server error' });
@@ -350,7 +409,80 @@ const getSalary = async (req, res) => {
       baseSalary: employee.monthlySalary, perDaySalary,
       unpaidLeaves, totalDeduction, netSalary,
       leaveLimit: employee.leaveLimit, leavesTaken: employee.leavesTaken,
+      joinedAt: employee.createdAt, // joining date for day-wise salary start
     });
+  } catch {
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// POST /api/attendance/employee/attendance/adjustment-request
+const submitAdjustmentRequest = async (req, res) => {
+  try {
+    const { date, reason, sessions } = req.body;
+    if (!date || !reason) {
+      return res.status(400).json({ message: 'Date and reason are required' });
+    }
+
+    // Check adjustment limit
+    const employee = await Employee.findById(req.user._id);
+    if (!employee) return res.status(404).json({ message: 'Employee not found' });
+
+    const limit = employee.adjustmentLimit ?? 2;
+    const taken = employee.adjustmentsTaken ?? 0;
+    if (taken >= limit) {
+      return res.status(403).json({
+        message: `Adjustment request limit reached (${taken}/${limit}). Contact your admin to increase your limit.`,
+        limitReached: true,
+        taken,
+        limit,
+      });
+    }
+
+    // Check for duplicate pending request
+    const existing = await AdjustmentRequest.findOne({
+      employeeId: req.user._id,
+      date,
+      status: 'pending',
+    });
+    if (existing) {
+      return res.status(400).json({ message: 'An adjustment request for this date is already pending' });
+    }
+
+    const adj = await AdjustmentRequest.create({
+      employeeId: req.user._id,
+      date,
+      reason,
+      sessions: Array.isArray(sessions) ? sessions : [],
+    });
+
+    // Increment adjustmentsTaken
+    await Employee.findByIdAndUpdate(req.user._id, { $inc: { adjustmentsTaken: 1 } });
+
+    res.status(201).json({ message: 'Adjustment request submitted', adjustment: adj });
+  } catch (error) {
+    console.error('Submit adjustment request error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// GET /api/attendance/employee/attendance/adjustment-requests
+const getMyAdjustmentRequests = async (req, res) => {
+  try {
+    const adjustments = await AdjustmentRequest.find({ employeeId: req.user._id }).sort({ createdAt: -1 });
+    res.json(adjustments);
+  } catch {
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// GET /api/attendance/employee/team
+const getTeamMembers = async (req, res) => {
+  try {
+    const members = await Employee.find({ role: 'employee' })
+      .select('name employeeId department designation')
+      .sort({ name: 1 });
+    res.json(members);
   } catch {
     res.status(500).json({ message: 'Server error' });
   }
@@ -368,4 +500,7 @@ module.exports = {
   applyLeave,
   getLeaveStatus,
   getSalary,
+  submitAdjustmentRequest,
+  getMyAdjustmentRequests,
+  getTeamMembers,
 };

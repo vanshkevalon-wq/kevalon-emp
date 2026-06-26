@@ -13,8 +13,12 @@ connectDB();
 const app = express();
 
 // Middleware
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim())
+  : ['http://localhost:3000', 'http://localhost:3001', 'http://localhost:4173', 'http://localhost:5173'];
+
 app.use(cors({
-  origin: ['http://localhost:3000', 'http://localhost:3001', 'http://localhost:5173'],
+  origin: allowedOrigins,
   credentials: true,
 }));
 app.use(express.json());
@@ -22,7 +26,7 @@ app.use(express.urlencoded({ extended: true }));
 
 // ── Beacon endpoint (MUST be before employee router — no auth header needed) ──
 // sendBeacon on tab close can't set Authorization headers, so token is in body
-app.post('/api/employee/attendance/session-end-beacon', async (req, res) => {
+app.post('/api/attendance/employee/attendance/session-end-beacon', async (req, res) => {
   try {
     const { token } = req.body;
     if (!token) return res.status(400).json({ message: 'No token' });
@@ -45,7 +49,7 @@ app.post('/api/employee/attendance/session-end-beacon', async (req, res) => {
     const attendance = await Attendance.findOne({
       employeeId: decoded.id,
       date: today,
-      nightLeavingTime: null,
+      sessionActive: true,
       morningEntryTime: { $ne: null },
     });
 
@@ -53,20 +57,31 @@ app.post('/api/employee/attendance/session-end-beacon', async (req, res) => {
       return res.status(200).json({ message: 'No active session' });
     }
 
-    const nightTime = new Date();
-    let totalMs = nightTime - attendance.morningEntryTime;
+    // Close ALL open session log entries (handles phantom duplicates gracefully)
+    const checkoutTime = new Date();
+    attendance.sessionLogs.forEach(s => {
+      if (!s.logoutTime) s.logoutTime = checkoutTime;
+    });
+    attendance.sessionActive = false;
+    attendance.nightLeavingTime = checkoutTime;
+
+    let totalMs = 0;
+    attendance.sessionLogs.forEach(s => {
+      if (s.loginTime && s.logoutTime) {
+        const ms = new Date(s.logoutTime) - new Date(s.loginTime);
+        if (ms > 0) totalMs += ms;
+      }
+    });
     if (attendance.breakStartTime && attendance.breakEndTime) {
       totalMs -= (attendance.breakEndTime - attendance.breakStartTime);
     }
     if (totalMs < 0) totalMs = 0;
     const hours = parseFloat((totalMs / (1000 * 60 * 60)).toFixed(2));
-    // Status: 8h+ = present, any time worked < 8h = half-day, 0h = absent
     const status = hours >= 8 ? 'present' : hours > 0 ? 'half-day' : 'absent';
+    attendance.totalWorkingHours = hours;
+    if (attendance.status !== 'leave') attendance.status = status;
 
-    await Attendance.updateOne(
-      { _id: attendance._id },
-      { $set: { nightLeavingTime: nightTime, sessionActive: false, totalWorkingHours: hours, status } }
-    );
+    await attendance.save();
 
     console.log(`[Beacon] Auto-checkout: emp=${decoded.id} | ${hours}h | ${status}`);
     res.status(200).json({ message: 'Session ended via beacon' });
@@ -77,9 +92,11 @@ app.post('/api/employee/attendance/session-end-beacon', async (req, res) => {
 });
 
 // ── Main Routes ──
+// Auth uses its own prefix; employee + admin are mounted under /attendance
+// to match the frontend API calls at /api/attendance/employee/* and /api/attendance/admin/*
 app.use('/api/auth', authRoutes);
-app.use('/api/employee', employeeRoutes);
-app.use('/api/admin', adminRoutes);
+app.use('/api/attendance/employee', employeeRoutes);
+app.use('/api/attendance/admin', adminRoutes);
 
 // Health check
 app.get('/api/health', (req, res) => {
@@ -97,7 +114,7 @@ app.use((err, req, res, next) => {
   res.status(500).json({ message: 'Internal server error' });
 });
 
-const PORT = process.env.PORT || 5000;
+const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 
@@ -112,7 +129,6 @@ app.listen(PORT, () => {
       const staleSessions = await Attendance.find({
         date: today,
         sessionActive: true,
-        nightLeavingTime: null,
         morningEntryTime: { $ne: null },
         $or: [
           { lastHeartbeat: { $lt: threeMinutesAgo } },
@@ -121,19 +137,40 @@ app.listen(PORT, () => {
       });
 
       for (const session of staleSessions) {
-        const nightTime = new Date();
-        let totalMs = nightTime - session.morningEntryTime;
+        // Close the open session log entry
+        const openIdx = session.sessionLogs.findIndex(s => !s.logoutTime);
+        if (openIdx === -1) {
+          // No open log — just mark inactive
+          await Attendance.updateOne({ _id: session._id }, { $set: { sessionActive: false } });
+          continue;
+        }
+
+        const checkoutTime = new Date();
+
+        // Close ALL open session log entries
+        session.sessionLogs.forEach(s => {
+          if (!s.logoutTime) s.logoutTime = checkoutTime;
+        });
+        session.sessionActive = false;
+        session.nightLeavingTime = checkoutTime;
+
+        let totalMs = 0;
+        session.sessionLogs.forEach(s => {
+          if (s.loginTime && s.logoutTime) {
+            const ms = new Date(s.logoutTime) - new Date(s.loginTime);
+            if (ms > 0) totalMs += ms;
+          }
+        });
         if (session.breakStartTime && session.breakEndTime) {
           totalMs -= (session.breakEndTime - session.breakStartTime);
         }
         if (totalMs < 0) totalMs = 0;
         const hours = parseFloat((totalMs / (1000 * 60 * 60)).toFixed(2));
         const status = hours >= 8 ? 'present' : hours > 0 ? 'half-day' : 'absent';
+        session.totalWorkingHours = hours;
+        if (session.status !== 'leave') session.status = status;
 
-        await Attendance.updateOne(
-          { _id: session._id },
-          { $set: { nightLeavingTime: nightTime, sessionActive: false, totalWorkingHours: hours, status } }
-        );
+        await session.save();
         console.log(`[AutoEnd] Stale session: emp=${session.employeeId} | ${hours}h | ${status}`);
       }
     } catch (e) {
@@ -142,4 +179,46 @@ app.listen(PORT, () => {
   };
 
   setInterval(autoEndStaleSessions, 30 * 1000);
+
+  // ── 7 PM cutoff: force-checkout all still-active sessions at 19:00 ──
+  const autoCheckoutAt7PM = async () => {
+    const now = new Date();
+    if (now.getHours() !== 19 || now.getMinutes() !== 0) return;
+    try {
+      const today = now.toISOString().split('T')[0];
+      const activeSessions = await Attendance.find({
+        date: today,
+        sessionActive: true,
+        morningEntryTime: { $ne: null },
+      });
+      const checkoutTime = new Date();
+      for (const session of activeSessions) {
+        session.sessionLogs.forEach(s => { if (!s.logoutTime) s.logoutTime = checkoutTime; });
+        session.sessionActive = false;
+        session.nightLeavingTime = checkoutTime;
+        let totalMs = 0;
+        session.sessionLogs.forEach(s => {
+          if (s.loginTime && s.logoutTime) {
+            const ms = new Date(s.logoutTime) - new Date(s.loginTime);
+            if (ms > 0) totalMs += ms;
+          }
+        });
+        if (session.breakStartTime && session.breakEndTime) {
+          totalMs -= (new Date(session.breakEndTime) - new Date(session.breakStartTime));
+        }
+        if (totalMs < 0) totalMs = 0;
+        const hours = parseFloat((totalMs / (1000 * 60 * 60)).toFixed(2));
+        session.totalWorkingHours = hours;
+        if (session.status !== 'leave') {
+          session.status = hours >= 8 ? 'present' : hours > 0 ? 'half-day' : 'absent';
+        }
+        await session.save();
+        console.log(`[7PM Cutoff] Auto-checkout: emp=${session.employeeId} | ${hours}h | ${session.status}`);
+      }
+    } catch (e) {
+      console.error('[7PM Cutoff] Error:', e.message);
+    }
+  };
+  // Check every minute if it's 7 PM
+  setInterval(autoCheckoutAt7PM, 60 * 1000);
 });

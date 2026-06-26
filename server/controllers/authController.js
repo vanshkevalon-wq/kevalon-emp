@@ -10,7 +10,7 @@ const generateToken = (id, role) => {
 // POST /api/auth/employee/register
 const employeeRegister = async (req, res) => {
   try {
-    const { employeeId, name, email, password, department, designation } = req.body;
+    const { employeeId, name, email, password, department, designation, birthday } = req.body;
 
     if (!employeeId || !name || !email || !password || !department || !designation) {
       return res.status(400).json({ message: 'All fields are required' });
@@ -46,6 +46,7 @@ const employeeRegister = async (req, res) => {
       designation: designation.trim(),
       monthlySalary: 0,
       leaveLimit: 2,
+      birthday: birthday || null,
     });
 
     await employee.save();
@@ -113,14 +114,16 @@ const employeeLogin = async (req, res) => {
 // POST /api/auth/admin/login
 const adminLogin = async (req, res) => {
   try {
-    const { adminId, password } = req.body;
+    // Accept either 'adminId' or 'email' as the identifier field
+    const identifier = req.body.adminId || req.body.email;
+    const { password } = req.body;
 
-    if (!adminId || !password) {
-      return res.status(400).json({ message: 'Please provide admin ID and password' });
+    if (!identifier || !password) {
+      return res.status(400).json({ message: 'Please provide admin ID/email and password' });
     }
 
     const admin = await Admin.findOne({
-      $or: [{ adminId }, { email: adminId }],
+      $or: [{ adminId: identifier }, { email: identifier }],
     });
 
     if (!admin) {
@@ -150,4 +153,80 @@ const adminLogin = async (req, res) => {
   }
 };
 
-module.exports = { employeeLogin, adminLogin, employeeRegister };
+// POST /api/attendance/employee/face-enroll
+// Saves the face descriptor for the authenticated employee
+const faceEnroll = async (req, res) => {
+  try {
+    const { descriptor } = req.body;
+    if (!descriptor || !Array.isArray(descriptor) || descriptor.length !== 128) {
+      return res.status(400).json({ message: 'Invalid face descriptor — must be a 128-element array' });
+    }
+    const employee = await Employee.findByIdAndUpdate(
+      req.user._id,
+      { faceDescriptor: descriptor },
+      { new: true }
+    ).select('-password');
+    if (!employee) return res.status(404).json({ message: 'Employee not found' });
+    res.json({ message: 'Face enrolled successfully' });
+  } catch (error) {
+    console.error('Face enroll error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// POST /api/attendance/employee/face-login
+// Compares submitted descriptor against all enrolled faces, logs in best match
+const faceLogin = async (req, res) => {
+  try {
+    const { descriptor } = req.body;
+    if (!descriptor || !Array.isArray(descriptor) || descriptor.length !== 128) {
+      return res.status(400).json({ message: 'Invalid face descriptor' });
+    }
+
+    // Load all employees that have a face enrolled
+    const employees = await Employee.find({ faceDescriptor: { $ne: null, $exists: true } }).select('-password');
+    if (employees.length === 0) {
+      return res.status(404).json({ message: 'No face data enrolled. Please log in with your password first.' });
+    }
+
+    // Euclidean distance between two 128-d vectors
+    const euclidean = (a, b) => {
+      let sum = 0;
+      for (let i = 0; i < 128; i++) sum += (a[i] - b[i]) ** 2;
+      return Math.sqrt(sum);
+    };
+
+    const THRESHOLD = 0.6; // face-api.js recommended: 0.5–0.6; use 0.6 for better real-world tolerance
+    let best = null;
+    let bestDist = Infinity;
+
+    for (const emp of employees) {
+      const dist = euclidean(descriptor, emp.faceDescriptor);
+      if (dist < bestDist) { bestDist = dist; best = emp; }
+    }
+
+    if (!best || bestDist > THRESHOLD) {
+      return res.status(401).json({ message: `Face not recognized (distance: ${bestDist.toFixed(3)})` });
+    }
+
+    const token = generateToken(best._id, 'employee');
+    res.json({
+      message: 'Face login successful',
+      token,
+      user: {
+        _id: best._id,
+        name: best.name,
+        email: best.email,
+        employeeId: best.employeeId,
+        department: best.department,
+        designation: best.designation,
+        role: best.role,
+      },
+    });
+  } catch (error) {
+    console.error('Face login error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+module.exports = { employeeLogin, adminLogin, employeeRegister, faceEnroll, faceLogin };

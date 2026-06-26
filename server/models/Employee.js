@@ -48,9 +48,25 @@ const employeeSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    adjustmentLimit: {
+      type: Number,
+      default: 2,
+    },
+    adjustmentsTaken: {
+      type: Number,
+      default: 0,
+    },
     role: {
       type: String,
       default: 'employee',
+    },
+    birthday: {
+      type: String, // stored as 'YYYY-MM-DD'
+      default: null,
+    },
+    faceDescriptor: {
+      type: [Number], // 128-element float array from face-api.js
+      default: null,
     },
   },
   { timestamps: true }

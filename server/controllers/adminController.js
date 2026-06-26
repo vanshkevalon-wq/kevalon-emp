@@ -2,6 +2,8 @@ const Employee = require('../models/Employee');
 const Attendance = require('../models/Attendance');
 const LeaveRequest = require('../models/LeaveRequest');
 const CheckinRequest = require('../models/CheckinRequest');
+const AdjustmentRequest = require('../models/AdjustmentRequest');
+const Payment = require('../models/Payment');
 
 // GET /api/admin/employees
 const getAllEmployees = async (req, res) => {
@@ -51,7 +53,7 @@ const getAllEmployees = async (req, res) => {
 // POST /api/admin/employee
 const createEmployee = async (req, res) => {
   try {
-    const { employeeId, name, password, email, department, designation, monthlySalary, leaveLimit } = req.body;
+    const { employeeId, name, password, email, department, designation, monthlySalary, leaveLimit, birthday, adjustmentLimit } = req.body;
 
     if (!employeeId || !name || !password || !email || !department || !designation) {
       return res.status(400).json({ message: 'All required fields must be provided' });
@@ -71,6 +73,8 @@ const createEmployee = async (req, res) => {
       designation,
       monthlySalary: monthlySalary || 0,
       leaveLimit: leaveLimit || 2,
+      birthday: birthday || null,
+      adjustmentLimit: adjustmentLimit !== undefined ? Number(adjustmentLimit) : 2,
     });
 
     await employee.save();
@@ -92,7 +96,7 @@ const createEmployee = async (req, res) => {
 const updateEmployee = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, email, department, designation, monthlySalary, leaveLimit, password } = req.body;
+    const { name, email, department, designation, monthlySalary, leaveLimit, password, birthday, adjustmentLimit } = req.body;
 
     const employee = await Employee.findById(id);
     if (!employee) return res.status(404).json({ message: 'Employee not found' });
@@ -103,6 +107,8 @@ const updateEmployee = async (req, res) => {
     if (designation) employee.designation = designation;
     if (monthlySalary !== undefined) employee.monthlySalary = monthlySalary;
     if (leaveLimit !== undefined) employee.leaveLimit = leaveLimit;
+    if (birthday !== undefined) employee.birthday = birthday || null;
+    if (adjustmentLimit !== undefined) employee.adjustmentLimit = adjustmentLimit;
     if (password) employee.password = password; // will be hashed by pre-save hook
 
     await employee.save();
@@ -148,6 +154,28 @@ const getPendingLeaves = async (req, res) => {
 
     res.json(leaves);
   } catch (error) {
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// GET /api/admin/leaves/today — employees on approved leave today
+const getTodayLeaves = async (req, res) => {
+  try {
+    const today = new Date().toISOString().split('T')[0];
+    const leaves = await LeaveRequest.find({ status: 'approved', leaveDate: today })
+      .populate('employeeId', 'name employeeId department designation')
+      .sort({ appliedAt: -1 });
+    // Return flat employee objects for easy display
+    const result = leaves.map(l => ({
+      _id: l.employeeId?._id,
+      name: l.employeeId?.name,
+      employeeId: l.employeeId?.employeeId,
+      department: l.employeeId?.department,
+      designation: l.employeeId?.designation,
+      leaveId: l._id,
+    }));
+    res.json(result);
+  } catch {
     res.status(500).json({ message: 'Server error' });
   }
 };
@@ -326,16 +354,235 @@ const rejectCheckin = async (req, res) => {
   }
 };
 
+// GET /api/attendance/admin/attendance-logs
+const getAttendanceLogs = async (req, res) => {
+  try {
+    const { date, employeeId, month, year } = req.query;
+    let query = {};
+
+    if (date) {
+      query.date = date;
+    } else if (month && year) {
+      const startDate = `${year}-${String(month).padStart(2, '0')}-01`;
+      const endDate = `${year}-${String(month).padStart(2, '0')}-31`;
+      query.date = { $gte: startDate, $lte: endDate };
+    }
+
+    if (employeeId) query.employeeId = employeeId;
+
+    const logs = await Attendance.find(query)
+      .populate('employeeId', 'name employeeId department designation')
+      .sort({ date: -1, createdAt: -1 });
+
+    res.json(logs);
+  } catch (error) {
+    console.error('Get attendance logs error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// GET /api/attendance/admin/adjustments/pending
+const getPendingAdjustments = async (req, res) => {
+  try {
+    const adjustments = await AdjustmentRequest.find({ status: 'pending' })
+      .populate('employeeId', 'name employeeId department designation')
+      .sort({ createdAt: -1 });
+    res.json(adjustments);
+  } catch {
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// PUT /api/attendance/admin/adjustments/:id/resolve
+const resolveAdjustment = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { decision } = req.body;
+
+    if (!['present', 'half-day', 'absent'].includes(decision)) {
+      return res.status(400).json({ message: 'Invalid decision. Use present, half-day, or absent.' });
+    }
+
+    const adj = await AdjustmentRequest.findById(id).populate('employeeId');
+    if (!adj) return res.status(404).json({ message: 'Adjustment request not found' });
+    if (adj.status !== 'pending') return res.status(400).json({ message: 'Already reviewed' });
+
+    adj.status = 'resolved';
+    adj.decision = decision;
+    adj.reviewedBy = req.user._id;
+    adj.reviewedAt = new Date();
+    await adj.save();
+
+    // Update or create the attendance record for that date
+    let attendance = await Attendance.findOne({ employeeId: adj.employeeId._id, date: adj.date });
+    if (!attendance) {
+      attendance = new Attendance({ employeeId: adj.employeeId._id, date: adj.date });
+    }
+
+    // If the adjustment has sessions (check-in / check-out times), apply them
+    if (adj.sessions && adj.sessions.length > 0) {
+      const datePart = adj.date; // YYYY-MM-DD
+
+      // Build sessionLogs from the employee-submitted HH:MM times
+      const newSessionLogs = adj.sessions
+        .filter(s => s.checkin && s.checkin.trim())
+        .map(s => {
+          const loginTime = new Date(`${datePart}T${s.checkin}:00`);
+          const logoutTime = s.checkout && s.checkout.trim()
+            ? new Date(`${datePart}T${s.checkout}:00`)
+            : null;
+          return { loginTime, logoutTime };
+        });
+
+      if (newSessionLogs.length > 0) {
+        attendance.sessionLogs = newSessionLogs;
+        attendance.morningEntryTime = newSessionLogs[0].loginTime;
+        const lastSession = newSessionLogs[newSessionLogs.length - 1];
+        attendance.nightLeavingTime = lastSession.logoutTime || null;
+        attendance.sessionActive = false;
+        attendance.adminAdjusted = true;
+      }
+    }
+
+    attendance.status = decision;
+    attendance.adminAdjusted = true;
+    await attendance.save();
+
+    res.json({ message: `Adjustment resolved: marked as ${decision}`, adjustment: adj });
+  } catch (error) {
+    console.error('Resolve adjustment error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// PUT /api/attendance/admin/adjustments/:id/reject
+const rejectAdjustment = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const adj = await AdjustmentRequest.findById(id);
+    if (!adj) return res.status(404).json({ message: 'Adjustment request not found' });
+    if (adj.status !== 'pending') return res.status(400).json({ message: 'Already reviewed' });
+
+    adj.status = 'rejected';
+    adj.reviewedBy = req.user._id;
+    adj.reviewedAt = new Date();
+    await adj.save();
+
+    res.json({ message: 'Adjustment request rejected', adjustment: adj });
+  } catch {
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// GET /api/attendance/admin/office-config
+const getOfficeConfig = async (req, res) => {
+  res.json({
+    lat: parseFloat(process.env.OFFICE_LAT) || 0,
+    lng: parseFloat(process.env.OFFICE_LNG) || 0,
+    radius: parseFloat(process.env.OFFICE_RADIUS_METERS) || 100,
+  });
+};
+
+// PUT /api/attendance/admin/office-config
+const updateOfficeConfig = async (req, res) => {
+  try {
+    const { lat, lng, radius } = req.body;
+    if (lat !== undefined) process.env.OFFICE_LAT = String(lat);
+    if (lng !== undefined) process.env.OFFICE_LNG = String(lng);
+    if (radius !== undefined) process.env.OFFICE_RADIUS_METERS = String(radius);
+    res.json({
+      message: 'Office config updated (runtime only — update .env to persist)',
+      lat: parseFloat(process.env.OFFICE_LAT),
+      lng: parseFloat(process.env.OFFICE_LNG),
+      radius: parseFloat(process.env.OFFICE_RADIUS_METERS),
+    });
+  } catch {
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// POST /api/admin/payments — mark salary as paid
+const markPaymentDone = async (req, res) => {
+  try {
+    const { employeeId, paymentMethod, paymentMonth, note } = req.body;
+
+    if (!employeeId || !paymentMonth) {
+      return res.status(400).json({ message: 'employeeId and paymentMonth are required' });
+    }
+
+    const employee = await Employee.findById(employeeId).select('-password');
+    if (!employee) return res.status(404).json({ message: 'Employee not found' });
+
+    // Calculate salary details
+    const leaves = await LeaveRequest.find({ employeeId: employee._id, status: 'approved' });
+    const unpaidLeaves = leaves.filter((l) => !l.isPaid).length;
+    const perDaySalary = parseFloat((employee.monthlySalary / 30).toFixed(2));
+    const totalDeduction = parseFloat((perDaySalary * unpaidLeaves).toFixed(2));
+    const netSalary = parseFloat((employee.monthlySalary - totalDeduction).toFixed(2));
+
+    const payment = new Payment({
+      employeeId: employee._id,
+      amount: netSalary,
+      baseSalary: employee.monthlySalary,
+      deductions: totalDeduction,
+      unpaidLeaves,
+      paymentMethod: paymentMethod || 'Bank Transfer',
+      paymentMonth,
+      note: note || '',
+      paidBy: req.user._id,
+    });
+
+    await payment.save();
+
+    res.status(201).json({
+      message: 'Payment recorded successfully',
+      payment,
+      employee: {
+        name: employee.name,
+        employeeId: employee.employeeId,
+        department: employee.department,
+        designation: employee.designation,
+        email: employee.email,
+      },
+    });
+  } catch (error) {
+    console.error('Mark payment error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// GET /api/admin/payments/:employeeId — get all payments for employee
+const getEmployeePayments = async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    const payments = await Payment.find({ employeeId })
+      .populate('employeeId', 'name employeeId department designation email monthlySalary')
+      .sort({ paymentDate: -1 });
+    res.json(payments);
+  } catch (error) {
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
 module.exports = {
   getAllEmployees,
   createEmployee,
   updateEmployee,
   deleteEmployee,
   getPendingLeaves,
+  getTodayLeaves,
   approveLeave,
   rejectLeave,
   getEmployeeAttendance,
+  getAttendanceLogs,
   getPendingCheckins,
   approveCheckin,
   rejectCheckin,
+  getPendingAdjustments,
+  resolveAdjustment,
+  rejectAdjustment,
+  getOfficeConfig,
+  updateOfficeConfig,
+  markPaymentDone,
+  getEmployeePayments,
 };
